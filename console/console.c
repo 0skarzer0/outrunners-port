@@ -346,11 +346,16 @@ uint32_t check_game_start(uint32_t mode, uint32_t seat_credits)
 	{
 		/* (the pause's QUIT GAME: a game being played ends, back to the title, with the sound and the wheel
 		   motor off as the ranking's first step leaves them before the title: game mode 1 does not do it, and
-		   the engine kept its revs and the race's song its sequence, issue 39) */
+		   the engine kept its revs and the race's song its sequence, issue 39), and the race over as the game's
+		   end leaves it (game_mode_play step 17): with race_started kept, the next game's race time and time
+		   left ran from its car select, its first lap some 10 seconds on at the start (issue 63) */
 		console.quit_seats &= (uint8_t)~(1u << screen->index);
 		if (mode == GAME_MODE_PLAY)
 		{
 			world->wheel_motor[screen->index] = game->wheel_motor[screen->index] = 0u;
+			screen->race_started = 0u;
+			screen->in_game = 0u;
+			screen->is_host = 0u;
 			reset_screen_sound();
 			AS32(screen->game_mode) = GAME_MODE_RESTART;
 			return GAME_MODE_RESTART;
