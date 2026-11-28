@@ -2775,6 +2775,12 @@ int main(int argc, char **argv)
 #else
 	read_mappings_file();
 #endif
+#if defined(SDL_PLATFORM_LINUX) && !defined(SDL_PLATFORM_ANDROID) && !defined(ORUNNERS_HANDHELD)
+	/* (a Switch controller, or one in Switch mode, through the kernel's driver (hid_nintendo) and evdev, not SDL's
+	   own HIDAPI driver: on Batocera its hidraw and the kernel's driver fought over it and no button reached the
+	   game, issue 65; SDL_JOYSTICK_HIDAPI_SWITCH=1 in the environment still picks SDL's) */
+	SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_SWITCH, "0");
+#endif
 	if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_GAMEPAD))
 		return fail("SDL could not start.", SDL_GetError());
 	forces_start();    /* (a racing wheel's forces, where the system has SDL's haptic part) */
