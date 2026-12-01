@@ -3,9 +3,9 @@
  *    Description: the forces the controllers give back: a racing wheel's centring spring, and the cabinet's
  *                 wheel motor as a wheel's shake, a game controller's rumble or a phone's vibration; and the
  *                 tyres sliding as a lighter shake and an eased spring
- *    Version:     0.2.1
+ *    Version:     0.2.2
  *    Created:     06-11-2026
- *    Modified:    27-11-2026
+ *    Modified:    30-11-2026
  *    Author:      Sebastian Toyos
  *
  *    license:BSD-3-Clause
@@ -19,13 +19,21 @@
  *      round the wheel's centre, for as long as the game runs; where the wheel has none, its autocentre
  *      (SDL_HAPTIC_AUTOCENTER) at that strength.
  *    - the shake: a sine (SDL_HAPTIC_SINE, SHAKE_PERIOD) at 'shake' percent of the wheel's strongest while the
- *      motor runs. A device with no sine (a game controller: an Xbox, a DualSense...) rumbles instead.
+ *      motor runs. A wheel with no sine, and a game controller (an Xbox, a DualSense...), rumble instead.
  *    A device is looked at once, the first frame it is a player's game controller with a force wanted: its
- *    haptic is kept where it has one of those effects, and closed where it has none (a game controller's,
- *    whose rumble is SDL's game controller rumble). SDL opening a haptic turns the device's own autocentre off,
+ *    haptic is kept where it has a spring or an autocentre (a wheel), and closed where it has neither (a game
+ *    controller's, whose rumble is SDL's game controller rumble; Linux can give a rumbling controller a sine too,
+ *    so a sine alone makes no wheel). SDL opening a haptic turns the device's own autocentre off,
  *    so with CENTRING at 0 and VIBRATION at 0 the haptic is not opened at all and the wheel is as its driver
  *    leaves it. The effects go along the wheel's one axis (SDL_HAPTIC_CARTESIAN, 1: DirectInput takes no polar
  *    direction for a device of one axis).
+ *    The game opens every device as a game controller, a wheel too (SET UP WHEEL's mapping), and SDL 3, unlike
+ *    SDL 2, says no game controller has a haptic (SDL_IsJoystickHaptic, and SDL_OpenHapticFromJoystick asks it)
+ *    unless its SDL2_COMPAT hint is on. From 1.4.0 (SDL 3) to 1.4.2 no wheel got its spring nor its shake (issue
+ *    67): on Windows it kept the autocentre SDL's DirectInput turns on as it opens a force feedback device, as
+ *    strong whatever CENTRING said, and its shake was asked for as a rumble. So the hint is on while a device's
+ *    haptic is opened, and only then (look). Opening the haptic apart, by its id (SDL_OpenHaptic), is no way
+ *    round it: on Windows SDL asks for the device exclusively there, and the open game controller has it so.
  *    An effect that lasts for ever (SDL_HAPTIC_INFINITY) does not on Windows nor on macOS: SDL gives its length
  *    there in microseconds in 32 bits (length * 1000: 71 minutes), and a wheel's driver may keep less of it (a
  *    Logitech G920's spring was gone a couple of bends into a race, issue 46). So the effects are run over and over
@@ -59,6 +67,7 @@
 #define VIBRATOR_NAME  "VIBRATOR_SERVICE"    /* the device's own, as SDL's Android haptics name it */
 #define VIBRATOR_SPAN  250    /* ms: a phone's vibration asked for at once... */
 #define VIBRATOR_RENEW 10     /* ...and again after this many frames (167 ms), before it ends */
+#define GAMEPAD_HAPTICS "SDL2_COMPAT"    /* SDL 3's hint for a game controller's haptic (no name in its headers) */
 #define SLIP_HOLD      8      /* frames: a slide felt past its end (133 ms) */
 #define SLIP_SPRING    67     /* percent: the spring's strength while the tyres slide (Cannonball-DX's) */
 
@@ -66,7 +75,7 @@ typedef struct
 {
 	SDL_JoystickID pad;      /* the player's game controller looked at, or 0 (SDL 3's none) */
 	bool looked;             /* its haptic opened (or found to have nothing) */
-	SDL_Haptic *haptic;      /* its haptic, where it has a spring, an autocentre or a sine */
+	SDL_Haptic *haptic;      /* its haptic, where it has a spring or an autocentre */
 	unsigned int kinds;      /* the haptic's effects (SDL_HAPTIC_*) */
 	int spring;              /* the spring effect, or -1 */
 	int centring;            /* the spring's strength (percent), as asked of the haptic */
@@ -153,24 +162,31 @@ static void make_sine(SDL_HapticEffect *effect, int shake)
 	effect->periodic.magnitude = (Sint16)(0x7fff * shake / 100);
 }
 
-/* The device's haptic, kept where it has an effect of ours */
+/* The device's haptic, kept where it can centre (a wheel's) */
 static void look(player_forces *forces, SDL_Joystick *joystick)
 {
-	SDL_Haptic *haptic;
+	SDL_Haptic *haptic = NULL;
 	unsigned int kinds;
+	bool able;
 
 	forces->looked = true;
-	if (!haptics || !SDL_IsJoystickHaptic(joystick))
+	if (!haptics)
 		return;
-	haptic = SDL_OpenHapticFromJoystick(joystick);
+	SDL_SetHint(GAMEPAD_HAPTICS, "1");    /* (a game controller's haptic, as SDL 2 gave it: issue 67) */
+	able = SDL_IsJoystickHaptic(joystick);
+	if (able)
+		haptic = SDL_OpenHapticFromJoystick(joystick);
+	SDL_SetHint(GAMEPAD_HAPTICS, "0");
 	if (!haptic)
 	{
-		fprintf(stderr, "forces: %s: %s\n", SDL_GetJoystickName(joystick), SDL_GetError());
+		fprintf(stderr, "forces: %s: %s\n", SDL_GetJoystickName(joystick),
+			able ? SDL_GetError() : "no haptic");
 		return;
 	}
 	kinds = SDL_GetHapticFeatures(haptic);
-	if (!(kinds & (SDL_HAPTIC_SPRING | SDL_HAPTIC_AUTOCENTER | SDL_HAPTIC_SINE)))
+	if (!(kinds & (SDL_HAPTIC_SPRING | SDL_HAPTIC_AUTOCENTER)))
 	{
+		fprintf(stderr, "forces: %s: no spring nor autocentre\n", SDL_GetJoystickName(joystick));
 		SDL_CloseHaptic(haptic);
 		return;
 	}

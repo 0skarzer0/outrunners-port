@@ -951,6 +951,23 @@ merged here; this repository adds console/, the ports and their documents.
   WHEEL ROTATION and CENTRING; Sebas tried it on his phone, on the touch controls ("está perfecto"). Not tried: a
   racing wheel or a game controller.
 
+## Done (30-11-2026)
+
+- Racing wheels' forces back (issue 67, a regression of 1.4.0's SDL 3; issue 46's reporter, a G920): the wheel
+  centred as hard whatever CENTRING said, and VIBRATION did nothing. SDL 3, unlike SDL 2, says no game controller
+  has a haptic (SDL_IsJoystickHaptic) unless its SDL2_COMPAT hint is on, and the game opens every device as a
+  game controller, a wheel too: from 1.4.0 to 1.4.2 no wheel's haptic was opened (so issue 46's fix and 1.4.2's
+  TYRE SLIP reached none). What was left on Windows is the autocentre SDL's DirectInput turns on as it opens a
+  force feedback device. forces.c's look turns the hint on while it opens a haptic, and only then; a haptic is
+  kept for a spring or an autocentre (a wheel), not for a sine alone, which Linux can give a rumbling controller:
+  those go on rumbling. outrunners.log says when a device has no haptic, or neither of the two. The tests before
+  had SDL's functions as stubs, which know nothing of this. Checked: forces.c with SDL 3.4.20 itself on Linux
+  (WSL) and virtual devices (uinput) opened as the game does: a G920's IDs with a spring, a sine and a gain (8 of
+  the 10 checks of its forces fail without the fix, none with it: the spring at CENTRING 30 and 80, run, eased to
+  67% in a slide and back, gone at 0; VIBRATION 50's sine, TYRE SLIP 20's) and a controller with rumble (still
+  rumble, no sine, with the fix and without); the hint off after; forces.c over the SDL 2 layer; every Windows
+  target with no warnings. Not tried: a real wheel, nor force feedback on Windows (DirectInput).
+
 ## To do
 
 - 32:9 (issue 44): for one player it would need each stage's scenery drawn further out than the game places
