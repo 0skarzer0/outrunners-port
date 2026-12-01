@@ -967,6 +967,9 @@ merged here; this repository adds console/, the ports and their documents.
   67% in a slide and back, gone at 0; VIBRATION 50's sine, TYRE SLIP 20's) and a controller with rumble (still
   rumble, no sine, with the fix and without); the hint off after; forces.c over the SDL 2 layer; every Windows
   target with no warnings. Not tried: a real wheel, nor force feedback on Windows (DirectInput).
+- 1.4.3: the version (CMakeLists.txt; the examples of the packages' names), docs/releases/v1.4.3.md: issues 63,
+  65 and 67. The assets are 1.4.0's (the extraction's layout unchanged): the devices' games of 1.4.0 to 1.4.2 are
+  taken.
 
 ## To do
 
