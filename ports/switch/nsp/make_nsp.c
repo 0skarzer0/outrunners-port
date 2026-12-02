@@ -279,6 +279,22 @@ static void nacp_for_install(uint8_t *nacp)
 	nacp[0x30F1] = 0;                /* LogoHandling: auto */
 }
 
+/* The title's version in its content meta, from control.nacp's DisplayVersion ("1.4.2"): major, minor and
+   patch in bits 26-31, 20-25 and 16-19 as the system's own versions; each release's higher than the one
+   before, so that the HOME menu takes the new control data (its name, version and icon) of an .nsp installed
+   over an older one: with the version the same (it was always 0) it kept the first one's (issue 63) */
+static uint32_t title_version(const uint8_t *nacp)
+{
+	char display[17];
+	unsigned major = 0, minor = 0, patch = 0;
+
+	memcpy(display, nacp + 0x3060, 16);
+	display[16] = '\0';
+	if (sscanf(display, "%u.%u.%u", &major, &minor, &patch) < 1)
+		return 0;
+	return (major & 0x3Fu) << 26 | (minor & 0x3Fu) << 20 | (patch & 0xFu) << 16;
+}
+
 static void content_id(const uint8_t hash[32], char *name, const char *suffix)
 {
 	static const char digits[] = "0123456789abcdef";
@@ -324,6 +340,7 @@ static int build(const nsp_inputs *inputs, FILE *log, nsp_step step, void *conte
 	named_file exefs_files[2], romfs_files[1], control_files[1 + LANGUAGES], meta_files[1], nsp_files[3];
 	uint8_t program_hash[32], control_hash[32], meta_hash[32];
 	uint64_t title_id = 0;
+	uint32_t version = 0;
 	const char *problem;
 
 	if ((problem = crypto_self_test()) != NULL)
@@ -397,6 +414,9 @@ static int build(const nsp_inputs *inputs, FILE *log, nsp_step step, void *conte
 	/* the control data: control.nacp and the icon for each language */
 	tell(step, context, "making the control data");
 	nacp_for_install(work->nacp.data);
+	version = title_version(work->nacp.data);
+	if (log)
+		fprintf(log, "version   %.16s (title version %u)\n", (const char *)work->nacp.data + 0x3060, version);
 	control_files[0] = (named_file){ "control.nacp", work->nacp.data, work->nacp.size };
 	for (int language = 0; language < LANGUAGES; language++)
 		control_files[1 + language] = (named_file){ icon_names[language], work->icon.data, work->icon.size };
@@ -412,7 +432,7 @@ static int build(const nsp_inputs *inputs, FILE *log, nsp_step step, void *conte
 	tell(step, context, "making the content meta");
 	snprintf(cnmt_name, sizeof(cnmt_name), "Application_%016llx.cnmt", (unsigned long long)title_id);
 	meta_files[0].name = cnmt_name;
-	if (!cnmt_build(title_id, program_hash, work->program_nca.size, control_hash, work->control_nca.size,
+	if (!cnmt_build(title_id, version, program_hash, work->program_nca.size, control_hash, work->control_nca.size,
 		&work->cnmt))
 		return failed(outcome, "There is not memory enough for the content meta", NULL);
 	meta_files[0].data = work->cnmt.data;

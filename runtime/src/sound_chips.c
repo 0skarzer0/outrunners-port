@@ -4,7 +4,7 @@
  *                 frame by frame
  *    Version:     0.1.0
  *    Created:     13-10-2026
- *    Modified:    29-10-2026
+ *    Modified:    13-11-2026
  *    Author:      Sebastian Toyos
  *
  *    license:BSD-3-Clause
@@ -20,6 +20,7 @@
 
 #include "s32/multipcm.h"
 #include "s32/ym3438.h"
+#include "s32/byte_order.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -77,6 +78,8 @@ static inline uint64_t divide(uint64_t x, uint32_t d)
 	return x / d;
 #endif
 }
+static double fm_gain = 1.0;   /* sound_chips_set_gains: the YM3438's in the mix */
+static uint8_t (*pcm_category_of)(uint32_t address);    /* sound_chips_set_categories */
 
 static uint64_t now(void)
 {
@@ -317,7 +320,7 @@ static void mix(void)
 				fm_part += 0.15 * sound.frame[0][index * 2 + (size_t)side];
 				pcm_part += pcm_frames ? 0.35 * sound.frame[1][at * 2 + (size_t)side] : 0.0;
 			}
-			sound.mix[index * 2 + (size_t)side] = clamp16(fm_part + pcm_part);
+			sound.mix[index * 2 + (size_t)side] = clamp16(fm_part * fm_gain + pcm_part);    /* (fm_gain 1: the same, exactly) */
 		}
 	}
 	sound.mix_frames = frames;
@@ -343,10 +346,11 @@ uint64_t sound_chips_frame_hash(void)
 
 uint64_t sound_board_state_hash(void)
 {
+	const uint8_t *ram = s32_order_v70(s32_board.shared_ram);    /* (as the Z80 holds it: s32/byte_order.h) */
 	uint64_t hash = 0xcbf29ce484222325ull;
 
-	hash = hash_bytes(s32_board.shared_ram, STACK_START - 0xE000u, hash);
-	return hash_bytes(s32_board.shared_ram + (STACK_END - 0xE000u), 0x10000u - STACK_END, hash);
+	hash = hash_bytes(ram, STACK_START - 0xE000u, hash);
+	return hash_bytes(ram + (STACK_END - 0xE000u), 0x10000u - STACK_END, hash);
 }
 
 const int32_t *sound_chips_frame_samples(int chip, size_t *count)
@@ -373,6 +377,19 @@ void sound_chips_join_sides(bool together)
 	sides_together = together;
 }
 
+void sound_chips_set_categories(uint8_t (*category_of)(uint32_t address))
+{
+	pcm_category_of = category_of;
+	sound.pcm.category_of = category_of;
+}
+
+void sound_chips_set_gains(double fm, const int32_t *pcm)
+{
+	fm_gain = fm;
+	for (int category = 0; category < MULTIPCM_CATEGORIES; category++)
+		sound.pcm.category_gain[category] = pcm ? pcm[category] : 256;
+}
+
 void sound_chips_attach(void)
 {
 	memset(&sound.fm, 0, sizeof(sound.fm));
@@ -385,6 +402,7 @@ void sound_chips_attach(void)
 	s32_fm_init(&sound.fm);
 	multipcm_init(&sound.pcm, S32_MULTIPCM_CLOCK, s32_pcm_sample_read);
 	multipcm_reset(&sound.pcm);
+	sound.pcm.category_of = pcm_category_of;    /* (a port's, kept across a reset) */
 	sound.fm_samples = sound.pcm_samples = 0;
 	sound.fm_buffer.first = sound.pcm_buffer.first = 0;
 	s32_board.chips.fm_read = fm_read;
