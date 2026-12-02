@@ -13,7 +13,11 @@ Work in progress for a Crazy Taxi upright with a NAOMI 2 and a 512 MB NetDIMM lo
    zoomed, NBG2 a strip a line (row scroll and row select), the bitmap layer (the road) by rows, sprites as quads
    from a texture cache, priorities as depth, colour offsets as vertex colours, the sprites' shadow pen, the text
    layer's blending over the sprites, fades taken away exactly. **Runs on the board at 60 fps** in attract mode and
-   most of a race (2026-11-13); the shadows, blending and fades are checked on a computer only so far.
+   most of a race (2026-11-13); the shadows, blending and fades are checked on a computer only so far. Since 2026-12-03, NBG0
+   unzoomed is drawn straight from a tile store (every tile's pens once in video memory, a quad a cell coloured
+   by the PowerVR's palettes, so a change of colours redraws nothing), and line-scrolled NBG2 redraws only the
+   cells in sight: both ways are those of [MisterPezz82's Dreamcast port](https://github.com/MisterPezz82/OutRunners-Dreamcast)
+   (BSD-3), on the same upstream. Not yet tried on the board.
 3. **Sound on the AICA** (`aica_sound.c`, runtime/src/multipcm_aica.c): the MultiPCM's 4 MB of samples
    (`/dimm/orunners.pcm`) in the AICA's RAM, its 28 voices on AICA channels whose registers the SH-4 works out from
    the MultiPCM's; the left seat's sound on both speakers. The YM3438 only gives the sound program its timers:

@@ -251,6 +251,36 @@ static void image_write_pens(void *context, int image, int width, int height, co
 			out[index] = twiddled[index];
 }
 
+/* Pens into a rectangle of an image of pens (the tile store), a 16 x 16 block at a time: in the twiddled order a
+   block is 128 bytes in a row, one burst of the store queues each 32 */
+static void image_write_pens_rect(void *context, int image, int x, int y, int width, int height, const uint8_t *pens,
+	int stride)
+{
+	static uint32_t block[32] __attribute__((aligned(32)));
+	const int image_width = pvr_images.width[image], image_height = pvr_images.height[image];
+	const int side = image_width < image_height ? image_width : image_height, mask = side - 1;
+	uint8_t *const bytes = (uint8_t *)block;
+
+	(void)context;
+	for (int top = y; top < y + height; top += 16)
+		for (int left = x; left < x + width; left += 16)
+		{
+			const uint32_t first = (spread((uint32_t)(top & mask)) | spread((uint32_t)(left & mask)) << 1)
+				+ (uint32_t)(left / side + top / side) * (uint32_t)side * (uint32_t)side;
+			const uint8_t *in = &pens[(size_t)(top - y) * (size_t)stride + (size_t)(left - x)];
+
+			memset(block, 0, sizeof(block));
+			for (int row = 0; row < 16; row++)
+				for (int column = 0; column < 16; column++)
+				{
+					const uint32_t texel = spread((uint32_t)row) | spread((uint32_t)column) << 1;
+
+					bytes[texel >> 1] |= (uint8_t)((in[row * stride + column] & 15) << ((texel & 1) * 4));
+				}
+			sq_cpy((uint8_t *)pvr_images.base[image] + first / 2, block, sizeof(block));
+		}
+}
+
 static void image_free(void *context, int image)
 {
 	(void)context;
@@ -302,7 +332,7 @@ static void image_write(void *context, int image, int x, int y, int width, int h
 }
 
 static const s32_scene_backend backend = { NULL, image_create, image_free, image_write, image_create_pens,
-	image_write_pens };
+	image_write_pens, image_write_pens_rect };
 
 /* A quad's texture format: ARGB1555 as it lies, or pens through one of the palette RAM's 64 banks of 16 */
 static uint32_t texture_format(const s32_scene_quad *quad)
@@ -317,7 +347,7 @@ void pvr_video_start(void)
 	pvr_init_params_t params = {
 		/* opaque, opaque modifiers, translucent, translucent modifiers, punch-through */
 		.opb_sizes = { PVR_BINSIZE_16, PVR_BINSIZE_0, PVR_BINSIZE_16, PVR_BINSIZE_0, PVR_BINSIZE_16 },
-		.vertex_buf_size = 512 * 1024,
+		.vertex_buf_size = 1024 * 1024,    /* (the tile store's quads: up to some 1000 a frame) */
 		.opb_overflow_count = 3,
 	};
 
@@ -456,12 +486,21 @@ void pvr_video_frame(pvr_video_stats *stats)
 	}
 	pvr_list_finish();
 
-	/* textured quads by image, so that a header is sent once an image (and offset colour): the order does not
-	   matter, depth decides (quads of a layer do not overlap; sprites have depths of their own) */
+	/* textured quads by image and palette, so that a header is sent once an image and palette (and offset colour):
+	   the order does not matter, depth decides (quads of a layer do not overlap; sprites have depths of their own).
+	   By palette first, then by image keeping that order (the tile store's quads take many palettes) */
 	{
-		static uint16_t count[IMAGES + 1];
+		static uint16_t count[IMAGES + 1], by_palette[4096];
+		uint16_t palettes[S32_SCENE_PALETTES + 2];
 		int at = 0;
 
+		memset(palettes, 0, sizeof(palettes));
+		for (int index = 0; index < frame->count; index++)
+			palettes[frame->quads[index].palette + 2]++;
+		for (int palette = 1; palette < S32_SCENE_PALETTES + 2; palette++)
+			palettes[palette] = (uint16_t)(palettes[palette] + palettes[palette - 1]);
+		for (int index = 0; index < frame->count; index++)
+			by_palette[palettes[frame->quads[index].palette + 1]++] = (uint16_t)index;
 		memset(count, 0, sizeof(count));
 		for (int index = 0; index < frame->count; index++)
 			if (frame->quads[index].image)
@@ -473,9 +512,13 @@ void pvr_video_frame(pvr_video_stats *stats)
 			count[image] = (uint16_t)at;
 			at += many;
 		}
-		for (int index = 0; index < frame->count; index++)
+		for (int place = 0; place < frame->count; place++)
+		{
+			const int index = by_palette[place];
+
 			if (frame->quads[index].image)
 				order[count[frame->quads[index].image]++] = (uint16_t)index;
+		}
 		ordered = at;
 	}
 	pvr_list_begin(PVR_LIST_PT_POLY);

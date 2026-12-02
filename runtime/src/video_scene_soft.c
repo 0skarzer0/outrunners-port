@@ -61,6 +61,16 @@ static void soft_write_pens(void *context, int image, int width, int height, con
 		soft.texels[image][index] = pens[index];
 }
 
+static void soft_write_pens_rect(void *context, int image, int x, int y, int width, int height, const uint8_t *pens,
+	int stride)
+{
+	(void)context;
+	for (int row = 0; row < height; row++)
+		for (int column = 0; column < width; column++)
+			soft.texels[image][(size_t)(y + row) * (size_t)soft.width[image] + (size_t)(x + column)] =
+				pens[(size_t)row * (size_t)stride + (size_t)column];
+}
+
 static void soft_free(void *context, int image)
 {
 	(void)context;
@@ -81,8 +91,9 @@ static void soft_write(void *context, int image, int x, int y, int width, int he
 			(size_t)width * sizeof(uint16_t));
 }
 
-static const s32_scene_backend backend = { NULL, soft_create, soft_free, soft_write, NULL, NULL };
-static const s32_scene_backend backend_pens = { NULL, soft_create, soft_free, soft_write, soft_create_pens, soft_write_pens };
+static const s32_scene_backend backend = { NULL, soft_create, soft_free, soft_write, NULL, NULL, NULL };
+static const s32_scene_backend backend_pens = { NULL, soft_create, soft_free, soft_write, soft_create_pens, soft_write_pens,
+	soft_write_pens_rect };
 static bool with_pens;
 
 const s32_scene_backend *s32_scene_soft_backend(long texels)

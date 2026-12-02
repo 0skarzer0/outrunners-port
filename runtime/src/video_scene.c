@@ -22,7 +22,7 @@
 
 #include <stdio.h>
 
-#define SCENE_QUADS        2048
+#define SCENE_QUADS        4096      /* (the tilemaps from the tile store: a quad a cell, some 350 a layer) */
 #define SCENE_SPRITES      512
 #define SCENE_PAGES        16        /* page images kept: 4 for NBG0 and 4 for NBG2 at most, and the text map */
 #define SCENE_SPRITE_SLOTS 2048      /* sprite images known (a power of two) */
@@ -57,6 +57,8 @@ typedef struct scene_page
 	uint16_t cells[2048];            /* their words when drawn (512 for a tilemap page) */
 	uint32_t versions[2048];         /* their colours' version when drawn */
 	bool drawn;
+	bool complete;                   /* every cell drawn as its word and colours were when last checked (cells out
+	                                    of sight are left for when they come into it: page_update) */
 	uint32_t generation;             /* the palette's when its cells were last checked */
 	uint16_t raw[2048] __attribute__((aligned(4)));    /* the cells' words in video RAM as last checked */
 	uint64_t row_cells[256];         /* each pixel row of the image: the cells (columns of 16 or 8) with a pixel
@@ -435,17 +437,22 @@ static scene_page *page_of(bool text, int page, int bank, const scene_layer *lay
 	choice->shift = layer->shift;
 	choice->used = scene.frame;
 	choice->drawn = false;
+	choice->complete = false;
 	memset(choice->row_cells, 0, sizeof(choice->row_cells));
 	return choice;
 }
 
-/* A tilemap page's cells that changed, redrawn in its image */
-static void page_update(scene_page *entry)
+/* A tilemap page's cells that changed, redrawn in its image: those in 'need' (a bit a cell, a word a row of 32
+   cells; NULL: all). The others are left as they are, to be drawn when they come into sight: a change of colours
+   (a stage's, line scrolled NBG2's) then redraws the cells in sight, not the four pages (the Dreamcast port's
+   mark_visible, MisterPezz82's OutRunners-Dreamcast) */
+static void page_update(scene_page *entry, const uint32_t *need)
 {
 	const uint16_t *now = (const uint16_t *)&s32_board.video_ram[(size_t)entry->page << 10];
+	bool complete = true;
 
 	/* (nothing to do when neither its cells nor any colour changed: one comparison of 1 KB) */
-	if (entry->drawn && entry->generation == scene.palette_generation && same(entry->raw, now, 1024))
+	if (entry->drawn && entry->complete && entry->generation == scene.palette_generation && same(entry->raw, now, 1024))
 		return;
 	entry->generation = scene.palette_generation;
 	memcpy(entry->raw, now, 1024);
@@ -458,6 +465,12 @@ static void page_update(scene_page *entry)
 
 		if (entry->drawn && entry->cells[cell] == word && entry->versions[cell] == version)
 			continue;
+		if (need && !(need[cell >> 5] >> (cell & 31) & 1))
+		{
+			/* (out of sight: its versions[] stays old, so that it is drawn once in sight; versions start at 1) */
+			complete = false;
+			continue;
+		}
 		entry->cells[cell] = word;
 		entry->versions[cell] = version;
 		{
@@ -498,6 +511,7 @@ static void page_update(scene_page *entry)
 		scene.out.texels_drawn += 256;
 	}
 	entry->drawn = true;
+	entry->complete = complete;
 }
 
 /* The text map's cells that changed, or whose character did, redrawn */
@@ -608,6 +622,231 @@ static void page_quad(const scene_layer *layer, scene_page *entry, float x0, flo
 	quad->v1 = v1;
 }
 
+/* ---- tilemaps drawn straight from a tile store ----
+ *
+ * The Dreamcast port's way (MisterPezz82's OutRunners-Dreamcast 0.4-0.5, BSD-3, ports/dreamcast/pvr/render_emit.c):
+ * every tile's 4-bit pens kept once in one image of pens (the tile store: 64 x 64 tiles; tiles come from the ROM and
+ * never change), and every piece of a cell in sight a quad from it, coloured through one of the frame's palettes.
+ * A change of colours (a stage's, a fade) then costs 16 colours a bank, not the cells redrawn: the pages' way
+ * redrew up to 33 000 texels in a frame there and dropped frames on the board. Used where a layer is not zoomed
+ * and its lines go together in a few rectangles; NBG2 when line scrolled, the text map and the bitmap stay
+ * images. A cell whose colours find no palette left (the sprites keep the rest of the 64) sends its layer back
+ * to its pages for that frame. */
+
+#define STORE_SIDE          1024
+#define STORE_TILES         4096        /* (STORE_SIDE / 16 squared) */
+#define STORE_HASH          8192
+#define STORE_PALETTES_MOST 40          /* of the frame's S32_SCENE_PALETTES: the sprites have the rest */
+#define STORE_MOST_RUNS     40          /* a scrolled layer's rectangles at most, else its pages (a strip a line) */
+#define STORE_KEEP_FRAMES   4           /* a tile drawn this recently is not replaced: the GPU may still read it */
+
+static struct
+{
+	bool tried;
+	bool off;                        /* (ORUNNERS_SCENE_NO_STORE: the pages' way only, for comparisons) */
+	int image;                       /* the tile store, 0 none */
+	uint32_t key[STORE_TILES];       /* the tile + 1 in each place, 0 free */
+	uint32_t last[STORE_TILES];      /* the frame it was last drawn */
+	uint32_t hand;
+	int16_t hash[STORE_HASH];        /* places by key, -1 empty (linear probing) */
+	uint8_t *empty;                  /* each tile: 0 not looked at, 1 all pen 0, 2 something drawn */
+	int16_t palette_of_bank[BANKS];  /* this frame's palette for a palette bank, or -1 */
+	uint32_t bank_frame[BANKS];      /* the frame palette_of_bank is of */
+	uint32_t pages_until[LAYERS];    /* a layer stays with its pages till then (it was line scrolled) */
+	uint8_t pens[256];
+} store;
+
+static int store_hash_of(uint32_t key)
+{
+	return (int)((key * 2654435761u) % STORE_HASH);
+}
+
+static int store_find(uint32_t key)
+{
+	for (int at = store_hash_of(key), n = 0; n < STORE_HASH; n++, at = (at + 1) % STORE_HASH)
+	{
+		if (store.hash[at] < 0)
+			return -1;
+		if (store.key[store.hash[at]] == key)
+			return store.hash[at];
+	}
+	return -1;
+}
+
+static void store_unhash(uint32_t key)
+{
+	int at = store_hash_of(key);
+
+	while (store.hash[at] >= 0 && store.key[store.hash[at]] != key)
+		at = (at + 1) % STORE_HASH;
+	if (store.hash[at] < 0)
+		return;
+	store.hash[at] = -1;
+	/* (the run after it put back in place) */
+	for (int next = (at + 1) % STORE_HASH; store.hash[next] >= 0; next = (next + 1) % STORE_HASH)
+	{
+		const int16_t place = store.hash[next];
+		int to = store_hash_of(store.key[place]);
+
+		store.hash[next] = -1;
+		while (store.hash[to] >= 0)
+			to = (to + 1) % STORE_HASH;
+		store.hash[to] = place;
+	}
+}
+
+static bool store_ready(void)
+{
+	if (!store.tried)
+	{
+		store.tried = true;
+		store.off = getenv("ORUNNERS_SCENE_NO_STORE") != NULL;
+		for (int index = 0; index < STORE_HASH; index++)
+			store.hash[index] = -1;
+		for (int bank = 0; bank < BANKS; bank++)
+			store.palette_of_bank[bank] = -1;
+		if (!store.off && scene.backend->image_create_pens && scene.backend->image_write_pens_rect
+			&& video.graphics.tile_count > 0
+			&& (store.empty = (uint8_t *)calloc((size_t)video.graphics.tile_count, 1)) != NULL)
+			store.image = image_of_room(STORE_SIDE, STORE_SIDE, NULL, true);
+	}
+	return store.image != 0;
+}
+
+/* Whether a tile has nothing drawn (all pen 0) */
+static bool tile_empty(uint32_t tile)
+{
+	if (!store.empty[tile])
+	{
+		const uint8_t *pens = video.graphics.tile_pens[tile];
+		uint8_t any = 0;
+
+#ifdef ORUNNERS_PACKED_PENS
+		for (int index = 0; index < 128; index++)
+#else
+		for (int index = 0; index < 256; index++)
+#endif
+			any |= pens[index];
+		store.empty[tile] = any ? 2 : 1;
+	}
+	return store.empty[tile] == 1;
+}
+
+/* The tile's place in the store, put there now if it is not; -1 when every place was drawn too recently */
+static int store_tile(uint32_t tile)
+{
+	const uint32_t key = tile + 1;
+	int place = store_find(key);
+
+	if (place < 0)
+	{
+		/* a place not drawn in the last frames, by a clock hand */
+		for (int n = 0; n < STORE_TILES && place < 0; n++)
+		{
+			const int at = (int)(store.hand++ % STORE_TILES);
+
+			if (!store.key[at] || store.last[at] + STORE_KEEP_FRAMES < scene.frame)
+				place = at;
+		}
+		if (place < 0)
+			return -1;
+		if (store.key[place])
+			store_unhash(store.key[place]);
+		{
+			const uint8_t *pens = video.graphics.tile_pens[tile];
+
+			for (int index = 0; index < 256; index++)
+#ifdef ORUNNERS_PACKED_PENS
+				store.pens[index] = (pens[index >> 1] >> ((index & 1) << 2)) & 15;
+#else
+				store.pens[index] = pens[index] & 15;
+#endif
+		}
+		scene.backend->image_write_pens_rect(scene.backend->context, store.image, (place % (STORE_SIDE / 16)) * 16,
+			(place / (STORE_SIDE / 16)) * 16, 16, 16, store.pens, 16);
+		store.key[place] = key;
+		{
+			int at = store_hash_of(key);
+
+			while (store.hash[at] >= 0)
+				at = (at + 1) % STORE_HASH;
+			store.hash[at] = (int16_t)place;
+		}
+		scene.out.images_drawn++;
+		scene.out.texels_drawn += 256;
+	}
+	store.last[place] = scene.frame;
+	return place;
+}
+
+/* A palette of the frame, found or made, for this colour of a layer's cells (its pen 0 not drawn); -1 if none */
+static int frame_palette_most(const uint16_t entries[16], int most);
+
+static int store_palette(const scene_layer *layer, int colour)
+{
+	const int bank = palette_index(layer->palette_base, layer->shift, colour << 4) >> 4;
+
+	if (store.bank_frame[bank] != scene.frame)
+	{
+		uint16_t entries[16];
+
+		entries[0] = 0;
+		for (int pen = 1; pen < 16; pen++)
+			entries[pen] = argb1555(scene.palette[palette_index(layer->palette_base, layer->shift, colour << 4 | pen)]);
+		store.bank_frame[bank] = scene.frame;
+		store.palette_of_bank[bank] = (int16_t)frame_palette_most(entries, STORE_PALETTES_MOST);
+	}
+	return store.palette_of_bank[bank];
+}
+
+/* Screen x0-x1, y0-y1 of a layer, from its plane's (1024 x 512: 'pages', NBG0's or NBG2's order) column and row
+   at x0, y0, a quad a piece of a cell; false if a cell found no palette or place (the quads so far stay: the
+   caller takes them back) */
+static bool store_rectangle(const scene_layer *layer, const int pages[4], int bank, int x0, int y0, int x1, int y1,
+	int column, int row)
+{
+	for (int y = y0; y < y1;)
+	{
+		const int source_y = (row + (y - y0)) & 0x1ff;
+		const int rows = 16 - (source_y & 15) < y1 - y ? 16 - (source_y & 15) : y1 - y;
+
+		for (int x = x0; x < x1;)
+		{
+			const int source_x = (column + (x - x0)) & 0x3ff;
+			const int columns = 16 - (source_x & 15) < x1 - x ? 16 - (source_x & 15) : x1 - x;
+			const int page = pages[((source_y >> 8) & 1) * 2 + ((source_x >> 9) & 1)];
+			const uint16_t word = video_word((uint32_t)page << 9 | (uint32_t)((source_y & 0xff) >> 4) << 5
+				| (uint32_t)((source_x & 0x1ff) >> 4));
+			const uint32_t tile = ((uint32_t)bank << 13 | (word & 0x1fff)) % video.graphics.tile_count;
+
+			if (!tile_empty(tile))
+			{
+				const int palette = store_palette(layer, (word >> 4) & 0x1ff);
+				const int place = palette >= 0 ? store_tile(tile) : -1;
+				s32_scene_quad *quad;
+				/* the piece's texels in its cell, flipped as the cell is */
+				const int a = source_x & 15, b = a + columns, c = source_y & 15, d = c + rows;
+				const float u = (float)((place % (STORE_SIDE / 16)) * 16), v = (float)((place / (STORE_SIDE / 16)) * 16);
+
+				if (place < 0 || !(quad = new_quad(layer, store.image)))
+					return false;
+				quad->palette = (int16_t)palette;
+				quad->x0 = (float)x;
+				quad->y0 = (float)y;
+				quad->x1 = (float)(x + columns);
+				quad->y1 = (float)(y + rows);
+				quad->u0 = u + (float)((word & 0x4000) ? 16 - a : a);
+				quad->u1 = u + (float)((word & 0x4000) ? 16 - b : b);
+				quad->v0 = v + (float)((word & 0x8000) ? 16 - c : c);
+				quad->v1 = v + (float)((word & 0x8000) ? 16 - d : d);
+			}
+			x += columns;
+		}
+		y += rows;
+	}
+	return true;
+}
+
 /* NBG0 or NBG1: video.c's draw_zoomed, as rectangles. Source columns in 12.20 (bit 29: which page across),
    rows too (bit 28: which page down) */
 static void zoomed_quads(int number)
@@ -644,6 +883,16 @@ static void zoomed_quads(int number)
 	x_start -= (uint32_t)sign_extend(video_register(center), x_zoom != 0x200 ? 10 : 9) * x_step;
 	source_y -= (uint32_t)sign_extend(video_register(center + 2), y_zoom != 0x200 ? 10 : 9) * y_step;
 
+	/* not zoomed: straight from the tile store, when every cell finds its colours */
+	if (x_zoom == 0x200 && y_zoom == 0x200 && store_ready())
+	{
+		const int first = scene.out.count;
+
+		if (store_rectangle(layer, pages, bank, 0, 0, 320, HEIGHT, (int)(x_start >> 20) & 0x3ff, (int)(source_y >> 20) & 0x1ff))
+			return;
+		scene.out.count = first;
+	}
+
 	for (int index = 0; index < 4; index++)
 	{
 		bool again = false;
@@ -655,7 +904,7 @@ static void zoomed_quads(int number)
 				again = true;
 			}
 		if (!again && (entries[index] = page_of(false, pages[index], bank, layer)) != NULL)
-			page_update(entries[index]);
+			page_update(entries[index], NULL);
 	}
 
 	/* rows: where the source crosses into the other half (256 rows) */
@@ -712,19 +961,10 @@ static void scrolled_quads(int number)
 		scene.missing |= S32_SCENE_MISSING_FLIP;
 		return;
 	}
-	for (int index = 0; index < 4; index++)
-	{
-		bool again = false;
+	/* its runs: lines that go on from the one above, a rectangle each */
+	static struct { int start, end, column, source; } runs[HEIGHT];
+	int run_count = 0;
 
-		for (int earlier = 0; earlier < index; earlier++)
-			if (pages[earlier] == pages[index])
-			{
-				entries[index] = entries[earlier];
-				again = true;
-			}
-		if (!again && (entries[index] = page_of(false, pages[index], bank, layer)) != NULL)
-			page_update(entries[index]);
-	}
 	for (int y = 0; y <= HEIGHT; y++)
 	{
 		int column = 0, source = 0;
@@ -746,19 +986,85 @@ static void scrolled_quads(int number)
 			continue;
 		if (y > run_start)
 		{
-			const int half = (run_source >> 7) & 2;
-			const int first = 512 - (run_column & 0x1ff);
-			const int width = first < 320 ? first : 320;
-
-			page_quad(layer, entries[half + ((run_column >> 9) & 1)], 0, (float)run_start, (float)width, (float)y,
-				(float)(run_column & 0x1ff), (float)(run_source & 0xff), 1, 1);
-			if (width < 320)
-				page_quad(layer, entries[half + (((run_column >> 9) & 1) ^ 1)], (float)width, (float)run_start, 320,
-					(float)y, 0, (float)(run_source & 0xff), 1, 1);
+			runs[run_count].start = run_start;
+			runs[run_count].end = y;
+			runs[run_count].column = run_column;
+			runs[run_count].source = run_source;
+			run_count++;
 		}
 		run_start = y;
 		run_column = column;
 		run_source = source;
+	}
+	/* a few rectangles: straight from the tile store, when every cell finds its colours (a layer scrolled line by
+	   line stays with its pages for two seconds, so that it does not go from one way to the other often) */
+	if (run_count > STORE_MOST_RUNS)
+		store.pages_until[LAYER_NBG0 + number] = scene.frame + 120;
+	if (scene.frame >= store.pages_until[LAYER_NBG0 + number] && store_ready())
+	{
+		const int first = scene.out.count;
+		bool done = true;
+
+		for (int run = 0; run < run_count && done; run++)
+			done = store_rectangle(layer, pages, bank, 0, runs[run].start, 320, runs[run].end, runs[run].column,
+				runs[run].source);
+		if (done)
+			return;
+		scene.out.count = first;
+	}
+	/* the cells in sight, a mask for each page (the same page twice: both its masks) */
+	{
+		static uint32_t need[4][16];
+
+		memset(need, 0, sizeof(need));
+		for (int run = 0; run < run_count; run++)
+			for (int y = runs[run].start; y < runs[run].end;)
+			{
+				const int row = (runs[run].source + (y - runs[run].start)) & 0x1ff;
+				const int rows = 16 - (row & 15) < runs[run].end - y ? 16 - (row & 15) : runs[run].end - y;
+
+				for (int x = 0; x < 320;)
+				{
+					const int column = (runs[run].column + x) & 0x3ff;
+					const int columns = 512 - (column & 0x1ff) < 320 - x ? 512 - (column & 0x1ff) : 320 - x;
+					const int first = (column & 0x1ff) >> 4, last = ((column & 0x1ff) + columns - 1) >> 4;
+
+					need[((row >> 8) & 1) * 2 + ((column >> 9) & 1)][(row & 0xff) >> 4] |=
+						(last >= 31 ? ~0u : (2u << last) - 1) & ~((1u << first) - 1);
+					x += columns;
+				}
+				y += rows;
+			}
+		for (int index = 0; index < 4; index++)
+			for (int other = 0; other < 4; other++)
+				if (other != index && pages[other] == pages[index])
+					for (int row = 0; row < 16; row++)
+						need[index][row] |= need[other][row];
+		for (int index = 0; index < 4; index++)
+		{
+			bool again = false;
+
+			for (int earlier = 0; earlier < index; earlier++)
+				if (pages[earlier] == pages[index])
+				{
+					entries[index] = entries[earlier];
+					again = true;
+				}
+			if (!again && (entries[index] = page_of(false, pages[index], bank, layer)) != NULL)
+				page_update(entries[index], need[index]);
+		}
+	}
+	for (int run = 0; run < run_count; run++)
+	{
+		const int half = (runs[run].source >> 7) & 2;
+		const int first = 512 - (runs[run].column & 0x1ff);
+		const int width = first < 320 ? first : 320;
+
+		page_quad(layer, entries[half + ((runs[run].column >> 9) & 1)], 0, (float)runs[run].start, (float)width,
+			(float)runs[run].end, (float)(runs[run].column & 0x1ff), (float)(runs[run].source & 0xff), 1, 1);
+		if (width < 320)
+			page_quad(layer, entries[half + (((runs[run].column >> 9) & 1) ^ 1)], (float)width, (float)runs[run].start,
+				320, (float)runs[run].end, 0, (float)(runs[run].source & 0xff), 1, 1);
 	}
 }
 
@@ -1493,8 +1799,9 @@ static scene_slot *sprite_image(const scene_sprite *sprite, const scene_layer *g
 	return slot;
 }
 
-/* A palette of the frame (an index), made or found: 'entries' the 16 colours */
-static int frame_palette(const uint16_t entries[16])
+/* A palette of the frame (an index), made or found: 'entries' the 16 colours; a new one only while the frame has
+   fewer than 'most' */
+static int frame_palette_most(const uint16_t entries[16], int most)
 {
 	uint32_t hash = 2166136261u;
 
@@ -1503,11 +1810,16 @@ static int frame_palette(const uint16_t entries[16])
 	for (int index = 0; index < scene.palette_count; index++)
 		if (scene.palette_hashes[index] == hash && memcmp(scene.palettes[index], entries, 32) == 0)
 			return index;
-	if (scene.palette_count >= S32_SCENE_PALETTES)
+	if (scene.palette_count >= most || scene.palette_count >= S32_SCENE_PALETTES)
 		return -1;
 	memcpy(scene.palettes[scene.palette_count], entries, 32);
 	scene.palette_hashes[scene.palette_count] = hash;
 	return scene.palette_count++;
+}
+
+static int frame_palette(const uint16_t entries[16])
+{
+	return frame_palette_most(entries, S32_SCENE_PALETTES);
 }
 
 /* The colours of a 4-bit sprite's pens in its group, as the frame's palettes: the pens drawn (with pen 0 and the

@@ -43,6 +43,10 @@ typedef struct
 	   its whole width x height pens, one byte each, a row after the other */
 	int (*image_create_pens)(void *context, int width, int height);
 	void (*image_write_pens)(void *context, int image, int width, int height, const uint8_t *pens);
+	/* Optional (NULL: the tilemaps are drawn from images of their pages only): width x height pens at (x, y) of an
+	   image of pens, one byte each, 'stride' bytes a row; x, y, width and height multiples of 16 (the tile store) */
+	void (*image_write_pens_rect)(void *context, int image, int x, int y, int width, int height, const uint8_t *pens,
+		int stride);
 } s32_scene_backend;
 
 /* Palettes of 16 colours a frame can give its pens' images (the PowerVR2's palette RAM holds 64) */
