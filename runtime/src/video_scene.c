@@ -439,6 +439,8 @@ static scene_page *page_of(bool text, int page, int bank, const scene_layer *lay
 	choice->drawn = false;
 	choice->complete = false;
 	memset(choice->row_cells, 0, sizeof(choice->row_cells));
+	/* (no cell counts as drawn: a cell left out of sight keeps these, which were another page's) */
+	memset(choice->versions, 0, sizeof(choice->versions));
 	return choice;
 }
 
@@ -622,78 +624,43 @@ static void page_quad(const scene_layer *layer, scene_page *entry, float x0, flo
 	quad->v1 = v1;
 }
 
-/* ---- tilemaps drawn straight from a tile store ----
+/* ---- tilemaps as pages of pens, coloured by the frame's palettes ----
  *
- * The Dreamcast port's way (MisterPezz82's OutRunners-Dreamcast 0.4-0.5, BSD-3, ports/dreamcast/pvr/render_emit.c):
- * every tile's 4-bit pens kept once in one image of pens (the tile store: 64 x 64 tiles; tiles come from the ROM and
- * never change), and every piece of a cell in sight a quad from it, coloured through one of the frame's palettes.
- * A change of colours (a stage's, a fade) then costs 16 colours a bank, not the cells redrawn: the pages' way
- * redrew up to 33 000 texels in a frame there and dropped frames on the board. Used where a layer is not zoomed
- * and its lines go together in a few rectangles; NBG2 when line scrolled, the text map and the bitmap stay
- * images. A cell whose colours find no palette left (the sprites keep the rest of the 64) sends its layer back
- * to its pages for that frame. */
+ * The Dreamcast port's idea (MisterPezz82's OutRunners-Dreamcast 0.4-0.5, BSD-3, ports/dreamcast/pvr/render_emit.c):
+ * the tiles' 4-bit pens in video memory, the PowerVR colouring them from its palette memory, so that a change of
+ * colours (a stage's, a fade) redraws nothing; the pages' way redrew up to 33 000 texels a frame there and dropped
+ * frames on the board. Here a page keeps the shape of the page (512 x 256 pens, each cell as its word flips it,
+ * redrawn only where a cell's word changes), so the cells of a row that take the same palette are one quad: on the
+ * board, a quad a cell (some 350 a layer) kept the PowerVR busy past a frame. Used where a layer is not zoomed and
+ * its lines go together in a few rectangles; NBG2 when line scrolled, the text map and the bitmap stay images of
+ * colours. A cell whose colours find no palette left (the sprites keep the rest of the 64) sends its layer back
+ * to the images of colours for that frame. */
 
-#define STORE_SIDE          1024
-#define STORE_TILES         4096        /* (STORE_SIDE / 16 squared) */
-#define STORE_HASH          8192
+#define PEN_PAGES           12          /* pages of pens kept: 4 for NBG0, 4 for NBG2, and some spare */
 #define STORE_PALETTES_MOST 40          /* of the frame's S32_SCENE_PALETTES: the sprites have the rest */
-#define STORE_MOST_RUNS     40          /* a scrolled layer's rectangles at most, else its pages (a strip a line) */
-#define STORE_KEEP_FRAMES   4           /* a tile drawn this recently is not replaced: the GPU may still read it */
+#define STORE_MOST_RUNS     40          /* a scrolled layer's rectangles at most, else its images (a strip a line) */
+
+typedef struct pen_page
+{
+	int image;                       /* 0: none */
+	int page, bank;
+	uint32_t used;
+	bool drawn;
+	uint16_t cells[512];             /* their words when drawn */
+	uint16_t raw[512] __attribute__((aligned(4)));    /* the page's words in video RAM as last checked */
+} pen_page;
 
 static struct
 {
 	bool tried;
-	bool off;                        /* (ORUNNERS_SCENE_NO_STORE: the pages' way only, for comparisons) */
-	int image;                       /* the tile store, 0 none */
-	uint32_t key[STORE_TILES];       /* the tile + 1 in each place, 0 free */
-	uint32_t last[STORE_TILES];      /* the frame it was last drawn */
-	uint32_t hand;
-	int16_t hash[STORE_HASH];        /* places by key, -1 empty (linear probing) */
+	bool off;                        /* (ORUNNERS_SCENE_NO_STORE: images of colours only, for comparisons) */
 	uint8_t *empty;                  /* each tile: 0 not looked at, 1 all pen 0, 2 something drawn */
 	int16_t palette_of_bank[BANKS];  /* this frame's palette for a palette bank, or -1 */
 	uint32_t bank_frame[BANKS];      /* the frame palette_of_bank is of */
-	uint32_t pages_until[LAYERS];    /* a layer stays with its pages till then (it was line scrolled) */
+	uint32_t pages_until[LAYERS];    /* a layer stays with its images of colours till then (it was line scrolled) */
+	pen_page pages[PEN_PAGES];
 	uint8_t pens[256];
 } store;
-
-static int store_hash_of(uint32_t key)
-{
-	return (int)((key * 2654435761u) % STORE_HASH);
-}
-
-static int store_find(uint32_t key)
-{
-	for (int at = store_hash_of(key), n = 0; n < STORE_HASH; n++, at = (at + 1) % STORE_HASH)
-	{
-		if (store.hash[at] < 0)
-			return -1;
-		if (store.key[store.hash[at]] == key)
-			return store.hash[at];
-	}
-	return -1;
-}
-
-static void store_unhash(uint32_t key)
-{
-	int at = store_hash_of(key);
-
-	while (store.hash[at] >= 0 && store.key[store.hash[at]] != key)
-		at = (at + 1) % STORE_HASH;
-	if (store.hash[at] < 0)
-		return;
-	store.hash[at] = -1;
-	/* (the run after it put back in place) */
-	for (int next = (at + 1) % STORE_HASH; store.hash[next] >= 0; next = (next + 1) % STORE_HASH)
-	{
-		const int16_t place = store.hash[next];
-		int to = store_hash_of(store.key[place]);
-
-		store.hash[next] = -1;
-		while (store.hash[to] >= 0)
-			to = (to + 1) % STORE_HASH;
-		store.hash[to] = place;
-	}
-}
 
 static bool store_ready(void)
 {
@@ -701,16 +668,13 @@ static bool store_ready(void)
 	{
 		store.tried = true;
 		store.off = getenv("ORUNNERS_SCENE_NO_STORE") != NULL;
-		for (int index = 0; index < STORE_HASH; index++)
-			store.hash[index] = -1;
 		for (int bank = 0; bank < BANKS; bank++)
 			store.palette_of_bank[bank] = -1;
 		if (!store.off && scene.backend->image_create_pens && scene.backend->image_write_pens_rect
-			&& video.graphics.tile_count > 0
-			&& (store.empty = (uint8_t *)calloc((size_t)video.graphics.tile_count, 1)) != NULL)
-			store.image = image_of_room(STORE_SIDE, STORE_SIDE, NULL, true);
+			&& video.graphics.tile_count > 0)
+			store.empty = (uint8_t *)calloc((size_t)video.graphics.tile_count, 1);
 	}
-	return store.image != 0;
+	return store.empty != NULL;
 }
 
 /* Whether a tile has nothing drawn (all pen 0) */
@@ -732,51 +696,73 @@ static bool tile_empty(uint32_t tile)
 	return store.empty[tile] == 1;
 }
 
-/* The tile's place in the store, put there now if it is not; -1 when every place was drawn too recently */
-static int store_tile(uint32_t tile)
+/* A page of pens, made or found, its cells whose words changed redrawn; NULL if there is no room */
+static pen_page *pen_page_of(int page, int bank)
 {
-	const uint32_t key = tile + 1;
-	int place = store_find(key);
+	pen_page *choice = NULL;
+	const uint16_t *now = (const uint16_t *)&s32_board.video_ram[(size_t)page << 10];
 
-	if (place < 0)
+	for (int index = 0; index < PEN_PAGES && !choice; index++)
+		if (store.pages[index].image && store.pages[index].page == page && store.pages[index].bank == bank)
+			choice = &store.pages[index];
+	if (!choice)
 	{
-		/* a place not drawn in the last frames, by a clock hand */
-		for (int n = 0; n < STORE_TILES && place < 0; n++)
+		/* a free entry, else the one used longest ago (not in the last frames: the PowerVR may still read it) */
+		for (int index = 0; index < PEN_PAGES; index++)
 		{
-			const int at = (int)(store.hand++ % STORE_TILES);
+			pen_page *entry = &store.pages[index];
 
-			if (!store.key[at] || store.last[at] + STORE_KEEP_FRAMES < scene.frame)
-				place = at;
+			if (!entry->image)
+			{
+				choice = entry;
+				break;
+			}
+			if (entry->used + 2 < scene.frame && (!choice || entry->used < choice->used))
+				choice = entry;
 		}
-		if (place < 0)
-			return -1;
-		if (store.key[place])
-			store_unhash(store.key[place]);
-		{
-			const uint8_t *pens = video.graphics.tile_pens[tile];
+		if (!choice)
+			return NULL;
+		if (!choice->image && !(choice->image = image_of_room(512, 256, NULL, true)))
+			return NULL;
+		choice->page = page;
+		choice->bank = bank;
+		choice->drawn = false;
+	}
+	choice->used = scene.frame;
+	/* (nothing to do when no word changed: one comparison of 1 KB) */
+	if (choice->drawn && same(choice->raw, now, 1024))
+		return choice;
+	memcpy(choice->raw, now, 1024);
+	for (uint32_t cell = 0; cell < 512; cell++)
+	{
+		const uint16_t word = video_word((uint32_t)page << 9 | cell);
+		const uint32_t tile = ((uint32_t)bank << 13 | (word & 0x1fff)) % video.graphics.tile_count;
+		const uint8_t *pens = video.graphics.tile_pens[tile];
 
-			for (int index = 0; index < 256; index++)
+		if (choice->drawn && choice->cells[cell] == word)
+			continue;
+		choice->cells[cell] = word;
+		for (int y = 0; y < 16; y++)
+		{
+			const int line = (word & 0x8000) ? 15 - y : y;
+
+			for (int x = 0; x < 16; x++)
+			{
+				const int column = (word & 0x4000) ? 15 - x : x;
 #ifdef ORUNNERS_PACKED_PENS
-				store.pens[index] = (pens[index >> 1] >> ((index & 1) << 2)) & 15;
+				store.pens[y * 16 + x] = (pens[(line * 16 + column) >> 1] >> ((column & 1) << 2)) & 15;
 #else
-				store.pens[index] = pens[index] & 15;
+				store.pens[y * 16 + x] = pens[line * 16 + column] & 15;
 #endif
+			}
 		}
-		scene.backend->image_write_pens_rect(scene.backend->context, store.image, (place % (STORE_SIDE / 16)) * 16,
-			(place / (STORE_SIDE / 16)) * 16, 16, 16, store.pens, 16);
-		store.key[place] = key;
-		{
-			int at = store_hash_of(key);
-
-			while (store.hash[at] >= 0)
-				at = (at + 1) % STORE_HASH;
-			store.hash[at] = (int16_t)place;
-		}
+		scene.backend->image_write_pens_rect(scene.backend->context, choice->image, (int)(cell & 31) * 16,
+			(int)(cell >> 5) * 16, 16, 16, store.pens, 16);
 		scene.out.images_drawn++;
 		scene.out.texels_drawn += 256;
 	}
-	store.last[place] = scene.frame;
-	return place;
+	choice->drawn = true;
+	return choice;
 }
 
 /* A palette of the frame, found or made, for this colour of a layer's cells (its pen 0 not drawn); -1 if none */
@@ -799,47 +785,85 @@ static int store_palette(const scene_layer *layer, int colour)
 	return store.palette_of_bank[bank];
 }
 
-/* Screen x0-x1, y0-y1 of a layer, from its plane's (1024 x 512: 'pages', NBG0's or NBG2's order) column and row
-   at x0, y0, a quad a piece of a cell; false if a cell found no palette or place (the quads so far stay: the
-   caller takes them back) */
-static bool store_rectangle(const scene_layer *layer, const int pages[4], int bank, int x0, int y0, int x1, int y1,
-	int column, int row)
+/* The pages of pens of a layer's four (NBG0's or NBG2's order); false if one has no room */
+static bool pen_pages(const int pages[4], int bank, pen_page *entries[4])
+{
+	for (int index = 0; index < 4; index++)
+	{
+		entries[index] = NULL;
+		for (int earlier = 0; earlier < index; earlier++)
+			if (pages[earlier] == pages[index])
+				entries[index] = entries[earlier];
+		if (!entries[index] && !(entries[index] = pen_page_of(pages[index], bank)))
+			return false;
+	}
+	return true;
+}
+
+/* Screen x0-x1, y0-y1 of a layer, from its plane's (1024 x 512: 'entries', NBG0's or NBG2's order) column and row
+   at x0, y0: a quad for each run of cells in a row that take the same palette in the same page (a cell with
+   nothing drawn goes with any); false if a cell found no palette (the quads so far stay: the caller takes them
+   back) */
+static bool store_rectangle(const scene_layer *layer, pen_page *const entries[4], int bank, int x0, int y0, int x1,
+	int y1, int column, int row)
 {
 	for (int y = y0; y < y1;)
 	{
 		const int source_y = (row + (y - y0)) & 0x1ff;
 		const int rows = 16 - (source_y & 15) < y1 - y ? 16 - (source_y & 15) : y1 - y;
+		const pen_page *run_page = NULL;
+		int run_x = x0, run_u = 0, run_palette = -1;
 
-		for (int x = x0; x < x1;)
+		for (int x = x0; x <= x1;)
 		{
 			const int source_x = (column + (x - x0)) & 0x3ff;
-			const int columns = 16 - (source_x & 15) < x1 - x ? 16 - (source_x & 15) : x1 - x;
-			const int page = pages[((source_y >> 8) & 1) * 2 + ((source_x >> 9) & 1)];
-			const uint16_t word = video_word((uint32_t)page << 9 | (uint32_t)((source_y & 0xff) >> 4) << 5
-				| (uint32_t)((source_x & 0x1ff) >> 4));
-			const uint32_t tile = ((uint32_t)bank << 13 | (word & 0x1fff)) % video.graphics.tile_count;
+			const int columns = x < x1 ? (16 - (source_x & 15) < x1 - x ? 16 - (source_x & 15) : x1 - x) : 0;
+			const pen_page *page = NULL;
+			int palette = -1;
 
-			if (!tile_empty(tile))
+			if (x < x1)
 			{
-				const int palette = store_palette(layer, (word >> 4) & 0x1ff);
-				const int place = palette >= 0 ? store_tile(tile) : -1;
-				s32_scene_quad *quad;
-				/* the piece's texels in its cell, flipped as the cell is */
-				const int a = source_x & 15, b = a + columns, c = source_y & 15, d = c + rows;
-				const float u = (float)((place % (STORE_SIDE / 16)) * 16), v = (float)((place / (STORE_SIDE / 16)) * 16);
+				const int which = ((source_y >> 8) & 1) * 2 + ((source_x >> 9) & 1);
+				const uint16_t word = entries[which]->cells[((source_y & 0xff) >> 4) << 5 | (source_x & 0x1ff) >> 4];
+				const uint32_t tile = ((uint32_t)bank << 13 | (word & 0x1fff)) % video.graphics.tile_count;
 
-				if (place < 0 || !(quad = new_quad(layer, store.image)))
+				page = entries[which];
+				if (!tile_empty(tile) && (palette = store_palette(layer, (word >> 4) & 0x1ff)) < 0)
 					return false;
-				quad->palette = (int16_t)palette;
-				quad->x0 = (float)x;
-				quad->y0 = (float)y;
-				quad->x1 = (float)(x + columns);
-				quad->y1 = (float)(y + rows);
-				quad->u0 = u + (float)((word & 0x4000) ? 16 - a : a);
-				quad->u1 = u + (float)((word & 0x4000) ? 16 - b : b);
-				quad->v0 = v + (float)((word & 0x8000) ? 16 - c : c);
-				quad->v1 = v + (float)((word & 0x8000) ? 16 - d : d);
 			}
+			/* the run so far ends where the page, or the palette, changes, and at the end of the row */
+			if (run_page && (page != run_page || (palette >= 0 && run_palette >= 0 && palette != run_palette) || x == x1
+				|| (source_x & 0x1ff) == 0))
+			{
+				if (run_palette >= 0)
+				{
+					s32_scene_quad *quad = new_quad(layer, run_page->image);
+
+					if (!quad)
+						return false;
+					quad->palette = (int16_t)run_palette;
+					quad->x0 = (float)run_x;
+					quad->y0 = (float)y;
+					quad->x1 = (float)x;
+					quad->y1 = (float)(y + rows);
+					quad->u0 = (float)run_u;
+					quad->u1 = (float)(run_u + (x - run_x));
+					quad->v0 = (float)(source_y & 0xff);
+					quad->v1 = (float)((source_y & 0xff) + rows);
+				}
+				run_page = NULL;
+			}
+			if (x == x1)
+				break;
+			if (!run_page)
+			{
+				run_page = page;
+				run_x = x;
+				run_u = source_x & 0x1ff;
+				run_palette = palette;
+			}
+			else if (run_palette < 0)
+				run_palette = palette;
 			x += columns;
 		}
 		y += rows;
@@ -861,6 +885,7 @@ static void zoomed_quads(int number)
 	int y_zoom = bit(video_register(0x00), 14) ? video_register(0x52 + 4 * (uint32_t)number) & 0xfff : x_zoom;
 	uint32_t x_step, y_step, x_start, source_y;
 	scene_page *entries[4];
+	pen_page *pens[4];
 
 	if (bit(video_register(0x02), 11 + number))
 		scene.missing |= S32_SCENE_MISSING_WINDOWS;
@@ -884,11 +909,11 @@ static void zoomed_quads(int number)
 	source_y -= (uint32_t)sign_extend(video_register(center + 2), y_zoom != 0x200 ? 10 : 9) * y_step;
 
 	/* not zoomed: straight from the tile store, when every cell finds its colours */
-	if (x_zoom == 0x200 && y_zoom == 0x200 && store_ready())
+	if (x_zoom == 0x200 && y_zoom == 0x200 && store_ready() && pen_pages(pages, bank, pens))
 	{
 		const int first = scene.out.count;
 
-		if (store_rectangle(layer, pages, bank, 0, 0, 320, HEIGHT, (int)(x_start >> 20) & 0x3ff, (int)(source_y >> 20) & 0x1ff))
+		if (store_rectangle(layer, pens, bank, 0, 0, 320, HEIGHT, (int)(x_start >> 20) & 0x3ff, (int)(source_y >> 20) & 0x1ff))
 			return;
 		scene.out.count = first;
 	}
@@ -963,6 +988,7 @@ static void scrolled_quads(int number)
 	}
 	/* its runs: lines that go on from the one above, a rectangle each */
 	static struct { int start, end, column, source; } runs[HEIGHT];
+	pen_page *pens[4];
 	int run_count = 0;
 
 	for (int y = 0; y <= HEIGHT; y++)
@@ -1000,13 +1026,13 @@ static void scrolled_quads(int number)
 	   line stays with its pages for two seconds, so that it does not go from one way to the other often) */
 	if (run_count > STORE_MOST_RUNS)
 		store.pages_until[LAYER_NBG0 + number] = scene.frame + 120;
-	if (scene.frame >= store.pages_until[LAYER_NBG0 + number] && store_ready())
+	if (scene.frame >= store.pages_until[LAYER_NBG0 + number] && store_ready() && pen_pages(pages, bank, pens))
 	{
 		const int first = scene.out.count;
 		bool done = true;
 
 		for (int run = 0; run < run_count && done; run++)
-			done = store_rectangle(layer, pages, bank, 0, runs[run].start, 320, runs[run].end, runs[run].column,
+			done = store_rectangle(layer, pens, bank, 0, runs[run].start, 320, runs[run].end, runs[run].column,
 				runs[run].source);
 		if (done)
 			return;

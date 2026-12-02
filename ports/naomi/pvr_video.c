@@ -257,11 +257,19 @@ static void image_write_pens_rect(void *context, int image, int x, int y, int wi
 	int stride)
 {
 	static uint32_t block[32] __attribute__((aligned(32)));
+	static uint8_t twiddled[256];    /* a 16 x 16 block's texel (row * 16 + column): its place in the twiddled order */
+	static bool ready;
 	const int image_width = pvr_images.width[image], image_height = pvr_images.height[image];
 	const int side = image_width < image_height ? image_width : image_height, mask = side - 1;
 	uint8_t *const bytes = (uint8_t *)block;
 
 	(void)context;
+	if (!ready)
+	{
+		for (int index = 0; index < 256; index++)
+			twiddled[index] = (uint8_t)(spread((uint32_t)(index >> 4)) | spread((uint32_t)(index & 15)) << 1);
+		ready = true;
+	}
 	for (int top = y; top < y + height; top += 16)
 		for (int left = x; left < x + width; left += 16)
 		{
@@ -273,7 +281,7 @@ static void image_write_pens_rect(void *context, int image, int x, int y, int wi
 			for (int row = 0; row < 16; row++)
 				for (int column = 0; column < 16; column++)
 				{
-					const uint32_t texel = spread((uint32_t)row) | spread((uint32_t)column) << 1;
+					const uint32_t texel = twiddled[row * 16 + column];
 
 					bytes[texel >> 1] |= (uint8_t)((in[row * stride + column] & 15) << ((texel & 1) * 4));
 				}

@@ -1,6 +1,6 @@
 # OutRunners en NAOMI — traspaso para otra sesión
 
-Última actualización: 2026-12-03 (ver «Código de cheviman 1.4.3 y almacén de tiles»). Estudio y medidas: [docs/study.md](docs/study.md). Detalle técnico del port:
+Última actualización: 2026-12-03 (ver «Código de cheviman 1.4.3 y páginas de pens»). Estudio y medidas: [docs/study.md](docs/study.md). Detalle técnico del port:
 [README.md](README.md). Índice del proyecto (los demás juegos del mueble):
 [naomi-wheel-games](https://github.com/0skarzer0/naomi-wheel-games). Este traspaso, el estudio y sus herramientas
 estaban hasta el 2026-11-13 en `outrunners/` y `docs/outrunners.md` de naomi-wheel-games; se movieron aquí para que
@@ -98,7 +98,7 @@ Arreglos de la fase 2 que conviene recordar:
 - **`memcmp` de newlib es byte a byte** en SH-4: `same()` compara por palabras (de 9 a 4 ms la escena).
 - Quads ordenados por textura y enviados con *direct rendering*: el envío de ~500 quads, de 3,5 a 1,2 ms.
 
-## Código de cheviman 1.4.3 y almacén de tiles (2026-12-03)
+## Código de cheviman 1.4.3 y páginas de pens (2026-12-03)
 
 Comparado con el port de Dreamcast 0.5.1 de [MisterPezz82](https://github.com/MisterPezz82/OutRunners-Dreamcast)
 (disco que dejó el usuario; fuentes en sus tags `v0.5`/`v0.5.1`). Ese port corre la versión **de consola**
@@ -108,29 +108,34 @@ render. El usuario eligió mejorar este port con lo suyo (no partir del de Dream
 - **Fusión de cheviman `v1.4.3`** (commit de merge en `naomi`): conflictos en `sound_chips.c` (la división de 64 bits
   y el *player* del MultiPCM, junto a las ganancias y categorías nuevas de SOUND), `video.c` (el fundido de tilemap
   nuevo, que solo usa `console/routes.c`, junto al estado en el heap) y el README. Compila y enlaza para NAOMI.
-- **NBG0 desde un almacén de tiles** (`video_scene.c`, «tilemaps drawn straight from a tile store»): sin zoom, cada
-  trozo de celda es un quad de una imagen de pens de 1024 x 1024 (4096 tiles, `image_write_pens_rect` nuevo en el
-  backend; en `pvr_video.c`, un bloque twiddled de 128 bytes por tile) con una paleta del fotograma (como mucho 40
-  de las 64: el resto para los sprites). Un cambio de colores ya no redibuja. Si una celda no encuentra paleta, esa
-  capa vuelve a sus páginas en ese fotograma. NBG2 también si cabe en ≤ 40 rectángulos; en carrera va casi siempre
-  línea a línea (por páginas), con 16–29 bancos por página: ni el almacén ni texturas de 8 bits le sirven.
-- **Páginas: solo las celdas a la vista** (`page_update(entry, need)`): NBG2 marca las celdas que tocan sus
-  tramos; las de fuera se quedan viejas hasta que entran. En el tramo malo del guion (fotogramas 4380–4530), las
-  35 000 celdas redibujadas eran todas por cambio de color, ninguna por cambio de tile.
-- `pvr_video.c`: quads ordenados por imagen y paleta (un header por paleta, no por quad); `vertex_buf_size` 1 MB;
-  `SCENE_QUADS` 4096 (en el guion, 854 como mucho).
+- **Primer intento, `or_tiles1`: almacén de tiles a la Dreamcast (un quad por celda) — MÁS LENTO EN PLACA.** El
+  usuario: «va muy lenta, era mejor la anterior». `live.py fps`: 30 fps con ~800 quads, `build_us` 4–6 ms pero
+  `wait_us` 12–18 ms: la PowerVR2 tardaba más de un fotograma (a 640 x 448 y en la lista punch-through, muchos
+  quads pequeños le cuestan mucho más que pocos grandes; el de Dreamcast pinta a 320 x 240). Con 270–400 quads, 60.
+  La imagen anterior se devolvió a la Pi; `or_tiles1` guardada en `/root/h-outrunners_dcport.tiles1.bin.gz`.
+  **Lección: en esta placa, contar quads además de texeles.**
+- **Ahora, `or_tiles2`: páginas de pens** (`video_scene.c`, «tilemaps as pages of pens»): cada página de NBG0 (sin
+  zoom) y de NBG2 (si cabe en ≤ 40 rectángulos) es una imagen de pens de 4 bits con la forma de la página (512 x 256,
+  cada celda con sus flips; se redibuja solo donde cambia la palabra de una celda), y **las celdas seguidas de una
+  fila con la misma paleta son un solo quad** (una celda vacía va con cualquiera): 12,8 veces menos quads que uno
+  por celda, tantos como antes (595 como mucho en el guion; antes 558). El color sale de las paletas del
+  fotograma (40 de las 64 como mucho; si no hay, esa capa vuelve a las imágenes de color ese fotograma).
+- **Imágenes de color: solo las celdas a la vista** (`page_update(entry, need)`): NBG2 línea a línea marca las celdas
+  que tocan sus tramos. Fallo encontrado y arreglado: al reutilizar una entrada para otra página quedaban sus
+  `versions[]` y celdas fuera de la vista se daban por dibujadas (césped azul bajo el coche); ahora `page_of` las
+  pone a 0.
+- `pvr_video.c`: `image_write_pens_rect` (bloque twiddled de 128 bytes por celda, tabla del orden twiddled), quads
+  ordenados por imagen y paleta, `vertex_buf_size` 1 MB.
 - **Comprobado en el PC** (`race_arcade.txt`, 9001 fotogramas, presupuesto de 2 M texeles): píxeles distintos de
-  `video.c` 0,675 % (igual que antes, ningún fotograma peor); texeles redibujados en toda la carrera 61,9 M → 18,5 M;
-  peor ventana de 30 fotogramas 2,56 M → 0,64 M. `ORUNNERS_SCENE_NO_STORE=1` para comparar sin almacén.
-- **Flycast**: arranca y el attract (con su carrera) se ve bien. **Sin probar en placa**: imagen `or_tiles1.bin.gz`
-  (md5 `2bace7a6ae33a0259e95d55fc1d76fe1`, bloque live `0x8c0cce6c`), en `Documents\dc2naomi\outrunners\`.
-  **Subida a la .251 el 2026-12-03** como `/boot/roms/h-outrunners_dcport.bin.gz` (el nombre que usa la fila
-  «OutRunners (System32)» del menú; el HANDOFF hablaba de `h-outrunners_naomi`, que ya no está en la Pi); la anterior
-  (md5 `9ea1df7457b0f61b458efea03cbacd57`) en `/root/h-outrunners_dcport.prev.bin.gz`.
+  `video.c` 0,675 % (igual que antes, ningún fotograma peor; también con `ORUNNERS_SCENE_NO_STORE=1`); texeles en
+  toda la carrera 61,9 M → 24,9 M; tramo malo de la carrera (fotogramas 4410–4470) de 2,2–2,6 M a 0,6 M por 30
+  fotogramas; 30 de 299 ventanas con algo más (páginas de pens nuevas al cambiar de escena, de 4 bits). Flycast:
+  arranca, attract bien. **Sin probar en placa**: `or_tiles2.bin.gz` (md5 `34fb7ef099ee80aa18c752ea78cacdb3`,
+  bloque live `0x8c0cce6c`), en `Documents\dc2naomi\outrunners\`. En la .251 sigue la anterior
+  (`h-outrunners_dcport.bin.gz`, md5 `9ea1df74…`).
 - Lo que no se trae del de Dreamcast: volúmenes de SOUND, botón MUSIC, REVERSE, VMU (son de la versión de consola);
-  quitar el filtro de parpadeo en 240p (mirar si la NAOMI de la .251 lo tiene puesto: la imagen saldría borrosa).
-- Pendiente: probar en placa (fps con `live.py ADDR fps 60` en el tramo de cambio de colores); si aún hay bajones,
-  el texto (`text_update` redibuja su mapa entero al cambiar colores) y NBG2 por presupuesto de celdas por fotograma.
+  quitar el filtro de parpadeo en 240p (mirar si la NAOMI de la .251 lo tiene puesto).
+- Pendiente: probar `or_tiles2` en placa (`live.py ADDR fps 120`: mirar `quads`, `wait_us` y `build_us`).
 
 ## Prueba en placa sobre naomi-kit (2026-11-13, 21:35)
 
