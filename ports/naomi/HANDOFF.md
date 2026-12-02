@@ -124,6 +124,9 @@ render. El usuario eligió mejorar este port con lo suyo (no partir del de Dream
   peor ventana de 30 fotogramas 2,56 M → 0,64 M. `ORUNNERS_SCENE_NO_STORE=1` para comparar sin almacén.
 - **Flycast**: arranca y el attract (con su carrera) se ve bien. **Sin probar en placa**: imagen `or_tiles1.bin.gz`
   (md5 `2bace7a6ae33a0259e95d55fc1d76fe1`, bloque live `0x8c0cce6c`), en `Documents\dc2naomi\outrunners\`.
+  **Subida a la .251 el 2026-12-03** como `/boot/roms/h-outrunners_dcport.bin.gz` (el nombre que usa la fila
+  «OutRunners (System32)» del menú; el HANDOFF hablaba de `h-outrunners_naomi`, que ya no está en la Pi); la anterior
+  (md5 `9ea1df7457b0f61b458efea03cbacd57`) en `/root/h-outrunners_dcport.prev.bin.gz`.
 - Lo que no se trae del de Dreamcast: volúmenes de SOUND, botón MUSIC, REVERSE, VMU (son de la versión de consola);
   quitar el filtro de parpadeo en 240p (mirar si la NAOMI de la .251 lo tiene puesto: la imagen saldría borrosa).
 - Pendiente: probar en placa (fps con `live.py ADDR fps 60` en el tramo de cambio de colores); si aún hay bajones,
