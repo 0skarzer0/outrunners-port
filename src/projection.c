@@ -296,8 +296,22 @@ static uint32_t function_address(uint32_t number)
 /* and back: the address of a function as its number, anything else as it is */
 static uint32_t address_function(uint32_t address)
 {
-	const uint32_t number = function_number(address);
-	return number != NO_FUNCTION ? number : address;
+	/* (the NAOMI's, as MisterPezz82's Dreamcast port does it: below the first function's address nothing is one,
+	   and the projection takes most records' handlers back several times a frame, each a binary search of the
+	   table: the last answers are kept, by the address, in a small table; the result is the same) */
+	static uint32_t cache_address[64], cache_number[64];
+	uint32_t slot, number, result;
+
+	if (address < game_code[0].address)
+		return address;
+	slot = (address ^ address >> 6) & 63u;
+	if (cache_address[slot] == address)
+		return cache_number[slot];
+	number = function_number(address);
+	result = number != NO_FUNCTION ? number : address;
+	cache_address[slot] = address;
+	cache_number[slot] = result;
+	return result;
 }
 
 /* the game's variables the C keeps in the host's memory (struct world), the runtime's one world's */

@@ -135,7 +135,21 @@ render. El usuario eligió mejorar este port con lo suyo (no partir del de Dream
   (`h-outrunners_dcport.bin.gz`, md5 `9ea1df74…`).
 - Lo que no se trae del de Dreamcast: volúmenes de SOUND, botón MUSIC, REVERSE, VMU (son de la versión de consola);
   quitar el filtro de parpadeo en 240p (mirar si la NAOMI de la .251 lo tiene puesto).
-- Pendiente: probar `or_tiles2` en placa (`live.py ADDR fps 120`: mirar `quads`, `wait_us` y `build_us`).
+- **`or_tiles2` en placa (2026-12-03): PEOR QUE LA ANTERIOR, retirada.** Attract: 47 fps de media (44–54), la
+  PowerVR2 ya sin espera (`wait_us` ~0) pero la CPU por encima del fotograma: juego 10,2 ms (antes 8,4: el código
+  de cheviman 1.4.3), sonido 1,2, escena 6,5, envío 1,6 = 19,5 ms. El usuario vio además **parpadeos y fallos de
+  color** que la anterior no tiene (sin diagnosticar; sospechas: la capa saltando entre páginas de pens e imágenes
+  de color cuando faltan paletas, y los sprites con menos de las 64 paletas). El PC no los veía (0,675 % igual).
+- `or_tiles3` = `or_tiles2` + la caché de `address_function` en `src/projection.c` (el recorte del port de
+  Dreamcast al código nuevo: el mismo resultado sin la búsqueda binaria): se lanzó pero no llegó a medirse.
+- **La .251 vuelve a la imagen anterior** (`h-outrunners_dcport.bin.gz`, md5 `9ea1df7457b0f61b458efea03cbacd57`,
+  lanzada). Guardadas en la Pi: `/root/h-outrunners_dcport.prev.bin.gz` (la misma) y
+  `/root/h-outrunners_dcport.tiles1.bin.gz`.
+- **Conclusión para quien siga:** en la arcade, el código nuevo de cheviman no aporta nada que se vea y cuesta
+  ~2 ms; el dibujo de fondos con paletas solo mejora texeles en el PC. Antes de retomarlo: medir en placa la
+  imagen anterior en las mismas pantallas (no hay cifras suyas de hoy), comparar `game_us` con y sin la fusión, y
+  buscar los parpadeos con `ORUNNERS_SCENE_DUMP` en los fotogramas en que una capa cambia de camino. La comparación
+  del PC no basta: en esta placa cuentan también los quads y el tiempo de CPU.
 
 ## Prueba en placa sobre naomi-kit (2026-11-13, 21:35)
 
